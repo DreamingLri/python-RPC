@@ -25,6 +25,37 @@ def parse_args():
     
     return parser.parse_args()
 
+def recv_all(sock):
+    # Read length
+    length_bytes = b''
+    while len(length_bytes) < 4:
+        try:
+            chunk = sock.recv(4 - len(length_bytes))
+            if not chunk:
+                return None
+            length_bytes += chunk
+        except timeout:
+            return None
+        except Exception:
+            return None
+
+    length = int.from_bytes(length_bytes, byteorder='big')
+
+    # Read body
+    data = b''
+    while len(data) < length:
+        try:
+            chunk = sock.recv(length - len(data))
+            if not chunk:
+                return None
+            data += chunk
+        except timeout:
+            return None
+        except Exception:
+            return None
+
+    return length_bytes + data
+
 # 解决粘包问题
 #消息序列化
 def format_message(data):
@@ -33,6 +64,8 @@ def format_message(data):
 
 #消息反序列化
 def parse_message(data):
+    if not data:
+        return None
     message_length = int.from_bytes(data[:4], byteorder='big')
     if len(data) < 4 + message_length:
         return None
@@ -46,6 +79,7 @@ class RPCClient:
         self.port = None
 
     def call(self, function, *args):
+        ClientSocket = None
         try:
             if self.ip == None or self.port == None:
                 print('You are not connect to any server, please use func join_server() first!')
@@ -69,122 +103,137 @@ class RPCClient:
             }        
         except ConnectionError as e:
             print('Cannot connect to server {}:{}'.format(self.ip, self.port))
-            ClientSocket.close()
+            if ClientSocket:
+                ClientSocket.close()
+            return
         except timeout as e:
             print("Connection timeout")
-            ClientSocket.close()
+            if ClientSocket:
+                ClientSocket.close()
+            return
+        except Exception as e:
+            print(f"Error connecting: {e}")
+            if ClientSocket:
+                ClientSocket.close()
+            return
 
         try:
             ClientSocket.sendall(format_message(data))
         except Exception as e:
             print('Send message error {}'.format(str(e)))
             ClientSocket.close()
+            return
 
         try:
-            result = ClientSocket.recv(1024)
+            result = recv_all(ClientSocket)
             result = parse_message(result)
 
-            if result['result'] == 'Function not found':
+            if result is None:
+                print('Cannot parse message from server')
+            elif result.get('result') == 'Function not found':
                 print('Function {} not found'.format(function))
             else:    
                 print('function: {}, args: {}, result: {}'.format(function, args, result['result']))
 
         except timeout as e:
             print("Connection timeout")
-            ClientSocket.close()
         except ConnectionError as e:
             print("Cannot connect to server {}:{}".format(self.ip, self.port))
-            ClientSocket.close()
         except Exception as e:
             print("Error: {}".format(str(e)))
-            ClientSocket.close()
+        finally:
+             ClientSocket.close()
         
     
     def list_functions(self):
-        if ipaddress.ip_address(self.reg_ip).version == 6:
-            ip_address = ipaddress.IPv6Address(self.ip).compressed
-            ClientSocket = socket(AF_INET6, SOCK_STREAM)
-            ClientSocket.connect((ip_address, self.reg_port))
-        else:
-            ClientSocket = socket(AF_INET, SOCK_STREAM)
-            ClientSocket.connect((self.reg_ip, self.reg_port))
-
-        data = {
-            'function': 'list'
-        }
-
-        ClientSocket.settimeout(5)
+        ClientSocket = None
         try:
+            if ipaddress.ip_address(self.reg_ip).version == 6:
+                ip_address = ipaddress.IPv6Address(self.reg_ip).compressed
+                ClientSocket = socket(AF_INET6, SOCK_STREAM)
+                ClientSocket.connect((ip_address, self.reg_port))
+            else:
+                ClientSocket = socket(AF_INET, SOCK_STREAM)
+                ClientSocket.connect((self.reg_ip, self.reg_port))
+
+            data = {
+                'function': 'list'
+            }
+
+            ClientSocket.settimeout(5)
             ClientSocket.send(format_message(data))
-        except Exception as e:
-            print('Send message error {}'.format(str(e)))
-            ClientSocket.close()
-        try:
-            result = ClientSocket.recv(1024)
+
+            result = recv_all(ClientSocket)
             result = parse_message(result)
             print('Available functions: {}'.format(result))
-            return result
-        except timeout:
-            print("Connection timeout")
             ClientSocket.close()
+            return result
+        except Exception as e:
+            print('Error list_functions: {}'.format(str(e)))
+            if ClientSocket:
+                ClientSocket.close()
 
     def list_online_servers(self):
-        if ipaddress.ip_address(self.reg_ip).version == 6:
-            ip_address = ipaddress.IPv6Address(self.reg_ip).compressed
-            ClientSocket = socket(AF_INET6, SOCK_STREAM)
-            ClientSocket.connect((ip_address, self.reg_port))
-        else:
-            ClientSocket = socket(AF_INET, SOCK_STREAM)
-            ClientSocket.connect((self.reg_ip, self.reg_port))
+        ClientSocket = None
+        try:
+            if ipaddress.ip_address(self.reg_ip).version == 6:
+                ip_address = ipaddress.IPv6Address(self.reg_ip).compressed
+                ClientSocket = socket(AF_INET6, SOCK_STREAM)
+                ClientSocket.connect((ip_address, self.reg_port))
+            else:
+                ClientSocket = socket(AF_INET, SOCK_STREAM)
+                ClientSocket.connect((self.reg_ip, self.reg_port))
 
-        data = {
-            'function': 'list_online_servers'
-        }        
-        ClientSocket.settimeout(5)
-        try:
+            data = {
+                'function': 'list_online_servers'
+            }
+            ClientSocket.settimeout(5)
             ClientSocket.send(format_message(data))
-        except Exception as e:
-            print('Send message error {}'.format(str(e)))
-            ClientSocket.close()
-        try:
-            result = ClientSocket.recv(1024)
+            result = recv_all(ClientSocket)
             result = parse_message(result)
             print('Online servers: {}'.format(result))
-        except timeout:
-            print("Connection timeout")
             ClientSocket.close()
+        except Exception as e:
+             print('Error list_online_servers: {}'.format(str(e)))
+             if ClientSocket:
+                 ClientSocket.close()
 
     def join_server(self):
-        if ipaddress.ip_address(self.reg_ip).version == 6:
-            ip_address = ipaddress.IPv6Address(self.reg_ip).compressed
-            ClientSocket = socket(AF_INET6, SOCK_STREAM)
-            ClientSocket.connect((ip_address, self.reg_port))
-        else:
-            ClientSocket = socket(AF_INET, SOCK_STREAM)
-            ClientSocket.connect((self.reg_ip, self.reg_port))
+        ClientSocket = None
+        try:
+            if ipaddress.ip_address(self.reg_ip).version == 6:
+                ip_address = ipaddress.IPv6Address(self.reg_ip).compressed
+                ClientSocket = socket(AF_INET6, SOCK_STREAM)
+                ClientSocket.connect((ip_address, self.reg_port))
+            else:
+                ClientSocket = socket(AF_INET, SOCK_STREAM)
+                ClientSocket.connect((self.reg_ip, self.reg_port))
 
-        data = {
-            'function': 'join_server'
-        }
-        ClientSocket.settimeout(5)
-        try:
+            data = {
+                'function': 'join_server'
+            }
+            ClientSocket.settimeout(5)
             ClientSocket.send(format_message(data))
-        except Exception as e:
-            print('Send message error {}'.format(str(e)))
-            ClientSocket.close()
-        try:
-            result = ClientSocket.recv(1024)
+
+            result = recv_all(ClientSocket)
             result = parse_message(result)
+
             if result == 'No server to connect':
                 print('There are no servers to connect!')
                 ClientSocket.close()
                 return
             
-            self.ip = result[1]
-            self.port = result[2]
-        except timeout:
-            print("Connection timeout")
+            if result:
+                self.ip = result[1]
+                self.port = result[2]
+            else:
+                print('Failed to join server (invalid response)')
             ClientSocket.close()
+
+        except Exception as e:
+            print('Error join_server: {}'.format(str(e)))
+            if ClientSocket:
+                ClientSocket.close()
 
 
 
@@ -199,7 +248,7 @@ if __name__ == "__main__":
     # client.join_server()
     # client.call('add', 1, 2)
     # client.call('sub', 3, 2)
-    # client.call('mull', 3, 2)
+    # client.call('mul', 3, 2)
 
     threads = []
     for i in range(10):

@@ -1,5 +1,5 @@
 import ipaddress
-import select
+import selectors
 import socket
 import json
 import argparse
@@ -37,6 +37,8 @@ def min(a, b):
     return a if a < b else b
 
 def sqrt(a):
+    if a < 0:
+        return "Error: Negative input for sqrt"
     return a ** 0.5
 
 def is_odd(a):
@@ -71,12 +73,45 @@ def parse_args():
         )
     return parser.parse_args()
 
+def recv_all(sock):
+    # Read length
+    length_bytes = b''
+    while len(length_bytes) < 4:
+        try:
+            chunk = sock.recv(4 - len(length_bytes))
+            if not chunk:
+                return None
+            length_bytes += chunk
+        except timeout:
+            return None
+        except Exception:
+            return None
+
+    length = int.from_bytes(length_bytes, byteorder='big')
+
+    # Read body
+    data = b''
+    while len(data) < length:
+        try:
+            chunk = sock.recv(length - len(data))
+            if not chunk:
+                return None
+            data += chunk
+        except timeout:
+            return None
+        except Exception:
+            return None
+
+    return length_bytes + data
+
 # 解决粘包问题
 def format_message(data):
     data = json.dumps(data).encode()
     return len(data).to_bytes(4, byteorder='big') + data
 
 def parse_message(data):
+    if not data:
+        return None
     message_length = int.from_bytes(data[:4], byteorder='big')
     if len(data) < 4 + message_length:
         return None
@@ -88,12 +123,14 @@ class RPCServer:
         self.name = name
         self.ip = ip
         self.port = port
+        self.selector = selectors.DefaultSelector()
 
     def register_function(self, name, func):
         #注册函数
         self.function_list[name] = func
         #连接注册中心
         registerSocket = socket(AF_INET, SOCK_STREAM)
+        registerSocket.settimeout(5)
         try:
             registerSocket.connect(('127.0.0.1', 8080))
         except ConnectionError as e:
@@ -107,11 +144,12 @@ class RPCServer:
         #发送注册消息
         registerSocket.sendall(format_message(data))
         #接收注册结果
-        result = registerSocket.recv(1024)
+        result = recv_all(registerSocket)
         result = parse_message(result)
         if result is None:
-            print('Cannot parse message')
+            print('Cannot parse message or timeout')
             registerSocket.close()
+            return
         #输出注册结果
         print(result['name'] + ' ' + result['message'])
         registerSocket.close()
@@ -129,50 +167,55 @@ class RPCServer:
         ServerSocket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
         ServerSocket.bind((self.ip, self.port))
         ServerSocket.listen(1024)
-        # ServerSocket.setblocking(False)
+        ServerSocket.setblocking(False)
         
-
-        epoll = select.epoll()
-        epoll.register(ServerSocket.fileno(), select.EPOLLIN)
+        self.selector.register(ServerSocket, selectors.EVENT_READ, self.accept)
         
-        socket_list = {}
-        client_address_list = {}
         print(f'Server started on {self.ip}:{self.port}')
         while True:
             try:
-                epoll_list = epoll.poll()
-                for sock_fileno, events in epoll_list:
-                    if sock_fileno == ServerSocket.fileno():
-                        connection, address = ServerSocket.accept()
-                        connection.setblocking(False)
-                        print(f'Connection from {address}')
-                        epoll.register(connection.fileno(), select.EPOLLIN)
-                        socket_list[connection.fileno()] = connection
-                        client_address_list[connection.fileno()] = address
-                    
-                    elif events & select.EPOLLIN:
-                        connection = socket_list[sock_fileno]
-                        self.handle_rpc(connection)
-                    
-                    elif events & select.EPOLLHUP:
-                        epoll.unregister(sock_fileno)
-                        socket_list[sock_fileno].close()
-                        del socket_list[sock_fileno]
-                        del client_address_list[sock_fileno]
-            except BlockingIOError:
-                pass
-        
+                events = self.selector.select(timeout=None)
+                for key, mask in events:
+                    callback = key.data
+                    callback(key.fileobj, mask)
+            except KeyboardInterrupt:
+                print("Stopping server...")
+                break
+            except Exception as e:
+                print(f"Error in event loop: {e}")
+
+    def accept(self, sock, mask):
+        conn, addr = sock.accept()
+        print(f'Connection from {addr}')
+        conn.setblocking(False)
+        self.selector.register(conn, selectors.EVENT_READ, self.read)
+
+    def read(self, conn, mask):
+        try:
+            self.handle_rpc(conn)
+        finally:
+            self.selector.unregister(conn)
+            # handle_rpc closes connection, but let's make sure
+            # If handle_rpc closes it, unregistering is enough?
+            # unregister must happen before close if using epoll, usually.
+            # handle_rpc closes it inside.
+            pass
 
     def handle_rpc(self, connection):
         connection.settimeout(5)
         try:
-            data = connection.recv(1024)
+            data = recv_all(connection)
         except timeout:
             print('Request timeout')
             connection.close()
+            return
         except ConnectionError as e:
             print('Cannot receive message {}'.format(str(e)))
             connection.close()
+            return
+        except Exception:
+            connection.close()
+            return
         
         data = parse_message(data)
 
@@ -235,8 +278,14 @@ class RPCServer:
         ip = '127.0.0.1'
         port = 8080
         onlineSocket = socket(AF_INET, SOCK_STREAM)
-        onlineSocket.connect((ip, port))
         onlineSocket.settimeout(5)
+        try:
+            onlineSocket.connect((ip, port))
+        except Exception as e:
+            print(f'Cannot connect to registrar: {e}')
+            onlineSocket.close()
+            return
+
         # 上线消息内容
         data = {
             'function': 'online',
@@ -248,16 +297,18 @@ class RPCServer:
             # 发送消息
             onlineSocket.sendall(format_message(data))
             # 接收回复
-            result = onlineSocket.recv(1024)
+            result = recv_all(onlineSocket)
             result = parse_message(result)
             # 输出回复
             print(result)
         except timeout:
             print('Connect registrar timeout')
-            onlineSocket.close()
         except ConnectionError as e:
             print('Cannot registrar error {}'.format(str(e)))
-            onlineSocket.close()
+        except Exception as e:
+             print(f'Error set_online: {e}')
+
+        onlineSocket.close()
 
 
 if __name__ == '__main__':
@@ -280,4 +331,3 @@ if __name__ == '__main__':
     server.register_function('is_odd', is_odd)
     server.register_function('is_even', is_even)
     server.run_server()
-    
